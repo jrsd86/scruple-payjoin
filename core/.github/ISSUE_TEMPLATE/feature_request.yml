@@ -1,0 +1,41 @@
+name: Feature / Improvement Proposal
+description: Propose a new feature, RPC endpoint, wallet UX improvement, or protocol enhancement
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Scruple prioritizes **minimalism, auditability, and consensus ossification**. Please review [`SPEC.md`](https://github.com/scruple-money/scruple/blob/master/SPEC.md) before proposing changes that affect protocol rules.
+
+  - type: dropdown
+    id: consensus_impact
+    attributes:
+      label: Does this affect consensus rules or wire format?
+      options:
+        - No — node UX, CLI, GUI, RPC, or tooling only
+        - P2P / Mempool policy only (non-consensus)
+        - Yes — consensus or wire format change (requires SPEC.md justification)
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement
+      description: What problem does this solve, and why does it matter for Scruple users or operators?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Design
+      description: Describe the proposed behavior, API/CLI surface, and any trade-offs or security considerations.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: What simpler alternatives (including doing nothing) were considered?

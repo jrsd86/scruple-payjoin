@@ -1,0 +1,6 @@
+auto identical pairs 2 of 5 in-sample ceiling 8 of 10
+joint {'joint': 3, 'unresolved': 2}
+auto {'ordinary': 3, 'unresolved': 2}
+manual identical pairs 5 of 5 in-sample ceiling 5 of 10
+joint {'joint': 3, 'unresolved': 2}
+manual {'joint': 3, 'unresolved': 2}

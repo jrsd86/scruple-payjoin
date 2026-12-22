@@ -1,0 +1,56 @@
+[workspace]
+members = [".", "gui"]
+
+[package]
+name = "scruple"
+version = "0.1.1"
+edition = "2021"
+authors = ["Scruple Developers"]
+license = "MIT"
+description = "Scruple (XSL / ℈) — minimalist, post-quantum (SQIsign + RandomX) UTXO cryptocurrency node"
+homepage = "https://scruple.money"
+repository = "https://github.com/scruple-money/scruple"
+documentation = "https://scruple.money/spec/"
+readme = "README.md"
+keywords = ["cryptocurrency", "post-quantum", "sqisign", "randomx", "utxo"]
+categories = ["cryptography::cryptocurrencies", "command-line-utilities"]
+
+[dependencies]
+argon2 = "0.5"
+bip39 = "2"
+blake3 = "1.5"
+chacha20poly1305 = "0.10"
+clap = { version = "4.5", features = ["derive"] }
+hex = "0.4"
+rand = "0.8"
+rand_chacha = "0.3"
+randomx-rs = "1.6"
+redb = "2"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
+rustls-pki-types = "1"
+scruple-cash-core = { path = "../mint/crates/scruple-cash-core" }
+scruple-cash-wallet = { path = "../mint/crates/scruple-cash-wallet" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+# Pinned to exact patch versions: deterministic HD wallet derivation (`scruple-hd-v1` /
+# `scruple-ms-hd-v1`) feeds `ChaCha20Rng` into `sqisign_rs::generate`, so any upstream
+# keygen tweak would silently alter derived addresses for existing 24-word BIP-39 seeds.
+sqisign-rs = "=0.6.1"
+sqisign-verify = "=0.6.1"
+thiserror = "2.0"
+tokio = { version = "1", features = ["rt-multi-thread", "time", "sync"] }
+tungstenite = { version = "0.24", default-features = false, features = ["handshake", "__rustls-tls"] }
+zeroize = { version = "1", features = ["derive"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Power", "Win32_System_SystemInformation", "Win32_System_Threading"] }
+
+[profile.dev.package.winterfell]
+opt-level = 3
+
+[profile.dev.package.scruple-cash-zk]
+opt-level = 3

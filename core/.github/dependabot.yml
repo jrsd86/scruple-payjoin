@@ -1,0 +1,53 @@
+version: 2
+updates:
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "monthly"
+    open-pull-requests-limit: 3
+    cooldown:
+      default-days: 14
+    commit-message:
+      prefix: "chore(deps)"
+    ignore:
+      # Major / breaking upgrades (including Cargo 0.x -> 0.y) are handled
+      # intentionally on planned milestones rather than via bot PRs.
+      - dependency-name: "*"
+        update-types:
+          - "version-update:semver-major"
+      # Exact-pinned / deterministic HD wallet keygen crates (`scruple-hd-v1` /
+      # `scruple-ms-hd-v1`); Dependabot security updates still bypass ignore rules.
+      - dependency-name: "sqisign-rs"
+      - dependency-name: "sqisign-verify"
+      - dependency-name: "rand_chacha"
+    groups:
+      rust-dependencies:
+        update-types:
+          - "minor"
+          - "patch"
+        patterns:
+          - "*"
+        exclude-patterns:
+          - "sqisign-rs"
+          - "sqisign-verify"
+          - "randomx-rs"
+          - "blake3"
+          - "argon2"
+          - "chacha20poly1305"
+          - "rand"
+          - "rand_chacha"
+          - "redb"
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "monthly"
+    open-pull-requests-limit: 2
+    cooldown:
+      default-days: 14
+    commit-message:
+      prefix: "chore(ci)"
+    groups:
+      github-actions:
+        patterns:
+          - "*"

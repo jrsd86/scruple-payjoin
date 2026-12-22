@@ -1,0 +1,26 @@
+# Consensus, cryptography, P2P, wallet custody, and release infrastructure
+# require maintainer review before merge.
+
+* @barrydeen
+
+# Consensus-critical protocol & validation
+/SPEC.md @barrydeen
+/src/params.rs @barrydeen
+/src/types.rs @barrydeen
+/src/codec.rs @barrydeen
+/src/crypto.rs @barrydeen
+/src/pow.rs @barrydeen
+/src/chain.rs @barrydeen
+/src/storage.rs @barrydeen
+
+# Network, RPC, and wallet custody
+/src/p2p.rs @barrydeen
+/src/rpc.rs @barrydeen
+/src/wallet.rs @barrydeen
+
+# Supply chain & CI/CD
+/Cargo.toml @barrydeen
+/Cargo.lock @barrydeen
+/gui/Cargo.toml @barrydeen
+/deny.toml @barrydeen
+/.github/ @barrydeen

@@ -1,0 +1,58 @@
+Scruple PayJoin 0.2.3 | Linux x86_64 | 2026-12-22
+rustc 1.94.0 (4a4ef493e 2026-03-02)
+cmake version 3.31.6
+Cargo locked offline tests. Final results by target. Topology rerun separately after a test fixture correction and fresh-address control.
+An early ordinary control included an immature reward. The node rejected it. The corrected test filters for maturity.
+     Running unittests src/lib.rs (target/debug/deps/scruple_payjoin-ec7ef360c8c14f0e)
+test tests::reject_external_networks ... ok
+test proof::proof_binds_tip_session_and_terms ... ok
+test tests::two_party_policy_and_fork ... ok
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 24.39s
+     Running unittests src/main.rs (target/debug/deps/scruple_payjoin-bac2246c173d79e4)
+test http::malformed_http ... ok
+test http::rejects_oversized_and_ambiguous_length ... ok
+test tests::expired_exchange_never_connects ... ok
+test http::truncated_and_expired ... ok
+test http::inherited_nonblocking_fragmented_request_no_eof ... ok
+test tests::confirm_unequal_inputs_from_devnet_funding ... ok
+test tests::lost_confirmation_does_not_report_success_or_retry ... ok
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 25.11s
+     Running tests/demo.rs (target/debug/deps/demo-1c5f0309204d406f)
+test two_nodes ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 20.98s
+     Running tests/history.rs (target/debug/deps/history-9c52df3d8a048bf7)
+test funding_order_and_wallet_selection ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 40.13s
+     Running tests/privacy.rs (target/debug/deps/privacy-dc8bc541d5ab1393)
+payment=5000 ordinary=[5000, 99994661] collaborative=[99994396, 100005000] two_input_control=[99994396, 100005000] bytes=604
+payment=10000000 ordinary=[10000000, 89999659] collaborative=[89999396, 110000000] two_input_control=[89999396, 110000000] bytes=604
+payment=49999500 ordinary=[49999500, 50000159] collaborative=[49999896, 149999500] two_input_control=[49999896, 149999500] bytes=604
+payment=99983014 ordinary=[16646, 99983014] collaborative=[16383, 199983014] two_input_control=[16383, 199983014] bytes=602
+payment=99994000 ordinary=[5661, 99994000] collaborative=[5398, 199994000] two_input_control=[5398, 199994000] bytes=602
+test alternative_spends_on_the_same_devnet_snapshot ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 33.74s
+     Running tests/topology.rs (target/debug/deps/topology-332fd44762e9967a)
+child isolated_inputs=1 confirmed_inputs=2 linked_height=Some(1)
+role=sender_first heights=1,2 confirmation=4 outputs=[89999396, 110000000] signatures=2 bytes=604
+child isolated_inputs=1 confirmed_inputs=2 linked_height=Some(2)
+role=sender_second heights=1,2 confirmation=4 outputs=[89999396, 110000000] signatures=2 bytes=604
+rate_control fee=604 change=89999396 bytes=604
+child isolated_inputs=1 confirmed_inputs=2 linked_height=Some(1)
+role=one_owner heights=1,2 confirmation=4 outputs=[89999396, 110000000] signatures=2 bytes=604
+child isolated_inputs=1 confirmed_inputs=2 linked_height=None
+role=fresh_control heights=1,2 confirmation=4 outputs=[89999396, 110000000] signatures=2 bytes=604
+test same_positions_different_owners ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 44.43s
+Manual launches and source launcher
+PASS rejected invoice mismatch
+PASS new session and independent commands (ephemeral IDs omitted)
+PASS closed session cannot be reused
+PASS source launcher manual round-trip, 99994000 grains
+Observer scoring
+auto identical pairs 2 of 5 in-sample ceiling 8 of 10
+joint {'joint': 3, 'unresolved': 2}
+auto {'ordinary': 3, 'unresolved': 2}
+manual identical pairs 5 of 5 in-sample ceiling 5 of 10
+joint {'joint': 3, 'unresolved': 2}
+manual {'joint': 3, 'unresolved': 2}
+PASS rustfmt check, shell syntax and unchanged core/ and mint/ relative to 0.2.2

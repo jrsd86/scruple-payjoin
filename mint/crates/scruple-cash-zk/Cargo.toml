@@ -1,0 +1,17 @@
+[package]
+name = "scruple-cash-zk"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Post-quantum hash-based STARK prover and verifier for SIP-0002 Scruple eCash"
+
+[dependencies]
+blake3.workspace = true
+rayon = "1"
+scruple-cash-core.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+winter-prover = { version = "0.13.1", features = ["concurrent"] }
+winterfell = { version = "0.13.1", features = ["concurrent"] }
+zeroize.workspace = true

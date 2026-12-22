@@ -1,0 +1,73 @@
+# Flatpak manifest for the Scruple desktop wallet, node and miner.
+#
+# Builds `scruple-gui` and the `scruple` CLI from this checkout, fully
+# offline. Crate sources come from `cargo-sources.json`, which is generated
+# from Cargo.lock and never committed (see packaging/flatpak/README.md):
+#
+#   flatpak-builder --user --install --force-clean build-dir \
+#     packaging/flatpak/money.scruple.wallet.yml
+
+id: money.scruple.wallet
+runtime: org.freedesktop.Platform
+runtime-version: "25.08"
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: scruple-gui
+
+finish-args:
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  # eframe renders through OpenGL (glow).
+  - --device=dri
+  # The embedded node talks to peers, and the miner to nodes and pools.
+  - --share=network
+  # No camera access by default: the QR scanner reads /dev/video* directly,
+  # which Flatpak only allows through --device=all. Users who want it can
+  # opt in with `flatpak override --user --device=all money.scruple.wallet`.
+
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin
+  env:
+    CARGO_HOME: /run/build/scruple/cargo
+    CARGO_NET_OFFLINE: "true"
+
+modules:
+  - name: scruple
+    buildsystem: simple
+    build-commands:
+      - cargo build --release --workspace --locked --offline
+      - install -Dm755 target/release/scruple-gui -t /app/bin
+      - install -Dm755 target/release/scruple -t /app/bin
+      - install -Dm644 packaging/flatpak/money.scruple.wallet.desktop -t /app/share/applications
+      - install -Dm644 packaging/flatpak/money.scruple.wallet.metainfo.xml -t /app/share/metainfo
+      - install -Dm644 assets/scruple-icon.svg /app/share/icons/hicolor/scalable/apps/money.scruple.wallet.svg
+      - |
+        for size in 64 128 256 512; do
+          dir=/app/share/icons/hicolor/${size}x${size}/apps
+          mkdir -p "$dir"
+          rsvg-convert -w "$size" -h "$size" assets/scruple-icon.svg -o "$dir/money.scruple.wallet.png"
+        done
+      - install -Dm644 LICENSE -t /app/share/licenses/money.scruple.wallet
+    sources:
+      - type: dir
+        path: ../..
+        # Exact paths from the repository root: flatpak-builder does not expand globs here.
+        # `data` and `wallet.json` are the CLI's defaults, so a checkout used to run a node
+        # or hold a wallet never copies chain data or keys into the build.
+        skip:
+          - .git
+          - .flatpak-builder
+          - target
+          - build-dir
+          - repo
+          - dist
+          - staging
+          - data
+          - wallet.json
+          - wallet.json.lock
+          - packaging/flatpak/cargo-sources.json
+          - packaging/orchard/tree
+          - orchard-dist
+      - cargo-sources.json

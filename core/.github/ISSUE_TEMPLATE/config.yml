@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a Security Vulnerability (Private)
+    url: https://github.com/scruple-money/scruple/security/advisories/new
+    about: Do NOT open public issues for security bugs. Use GitHub Private Vulnerability Reporting instead.
+  - name: Scruple Website & Whitepaper
+    url: https://scruple.money
+    about: Protocol overview, whitepaper, and rendered specification.

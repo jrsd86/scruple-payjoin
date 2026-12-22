@@ -1,0 +1,80 @@
+name: Bug Report
+description: Report a non-security bug in the Scruple node, CLI, or desktop wallet
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > **Security Warning:** If this bug is a security vulnerability (consensus split, signature forgery, crash/DoS over P2P, wallet key exposure, etc.), **STOP** and report it privately via [GitHub Private Vulnerability Reporting](https://github.com/scruple-money/scruple/security/advisories/new).
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - Consensus / Chain / Mempool
+        - Proof-of-Work (RandomX) / Mining
+        - Cryptography / Signatures / Multisig
+        - P2P Networking / Sync
+        - JSON-RPC / Block Explorer
+        - Storage / Pruning / Reorg
+        - CLI Wallet (`scruple`)
+        - Desktop GUI (`scruple-gui`)
+        - Build / Packaging / Docs
+    validations:
+      required: true
+
+  - type: dropdown
+    id: network
+    attributes:
+      label: Network
+      options:
+        - mainnet
+        - testnet
+        - devnet
+        - N/A
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Version / Commit Hash
+      placeholder: "e.g., v0.0.1 or commit abc1234"
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: OS & Architecture
+      placeholder: "e.g., Linux x86_64 (Arch / Ubuntu 24.04), Rust 1.98.1"
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the unexpected behavior vs. what you expected.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to Reproduce
+      description: Exact CLI commands, flags, or GUI actions to reproduce the issue.
+      placeholder: |
+        1. Start node with `scruple node --network devnet ...`
+        2. Run `...`
+        3. Observe error: `...`
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs
+      description: Paste logs here. **Redaction reminder:** Never paste your 24-word BIP-39 phrase, private keys, wallet JSON, or `.cookie` contents!
+      render: text

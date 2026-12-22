@@ -1,0 +1,47 @@
+# Build artifacts & release packaging
+target/
+dist/
+*.tar.gz
+SHA256SUMS.txt
+SHA256SUMS.txt.asc
+
+# Node & test data directories
+n1/
+n2/
+ntest/
+data/
+mainnet-data/
+testnet-data/
+testnet-vps-data/
+testnet-lan-*/
+explorer-data/
+*.redb
+*.bak
+
+# Secrets, auth cookies, wallet files, and lockfiles
+# Never commit wallets, mnemonics, RPC cookies, or local peer tables.
+*.cookie
+*.json.lock
+/*.json
+wallet*.json
+*-wallet.json
+peers.json
+pending-multisig.json
+partial*.json
+.env
+.env.*
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Flatpak builds (packaging/flatpak/README.md)
+.flatpak-builder/
+build-dir/
+repo/
+packaging/flatpak/cargo-sources.json
+
+# Orchard publishing (packaging/orchard/README.md)
+packaging/orchard/tree/
+orchard-dist/
+orchard-tree-*.tgz

@@ -1,0 +1,684 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag name (e.g. v0.0.1)"
+        required: true
+        type: string
+      create_release:
+        description: "Create a draft GitHub Release (set false for build-only dry runs)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  build-linux:
+    name: Build Linux x86_64 (.tar.gz, .deb, .AppImage)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Determine release tag
+        id: meta
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          VER="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "ver=${VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Linux packaging & inspection dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            binutils \
+            librsvg2-bin \
+            file
+
+      - name: Cache Cargo registry for Ubuntu 22.04 build
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/ubuntu2204-cargo/registry/index
+            ${{ runner.temp }}/ubuntu2204-cargo/registry/cache
+            ${{ runner.temp }}/ubuntu2204-cargo/git/db
+          key: ubuntu-22.04-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ubuntu-22.04-cargo-registry-
+
+      - name: Build release binaries in Ubuntu 22.04 (glibc 2.35)
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/ubuntu2204-cargo"
+          # Build inside ubuntu:22.04 so Linux binaries link against glibc <= 2.35
+          # (compatible with Debian 12/13, Ubuntu 22.04+, Mint 21+, Fedora, Arch, etc.)
+          # rather than ubuntu-latest (Ubuntu 26.04 / glibc 2.43).
+          # Pinned by digest so every release uses the same Ubuntu 22.04 base image.
+          # Update the tag and digest together.
+          docker run --rm \
+            -e DEBIAN_FRONTEND=noninteractive \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
+            -e CARGO_HOME=/cargo-home \
+            -e RUSTUP_HOME=/tmp/rustup \
+            -v "${PWD}:/work" \
+            -v "${RUNNER_TEMP}/ubuntu2204-cargo:/cargo-home" \
+            -w /work \
+            ubuntu:22.04@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb bash -euo pipefail -c '
+              trap '\''chown -R "${HOST_UID}:${HOST_GID}" /work/target /cargo-home 2>/dev/null || true'\'' EXIT
+
+              apt-get update
+              apt-get install -y --no-install-recommends \
+                build-essential \
+                ca-certificates \
+                curl \
+                cmake \
+                pkg-config \
+                libwayland-dev \
+                libxkbcommon-dev \
+                libgl1-mesa-dev \
+                libxcb-render0-dev \
+                libxcb-shape0-dev \
+                libxcb-xfixes0-dev
+
+              RUST_TOOLCHAIN="$(awk -F\" '\''/^channel[[:space:]]*=/ {print $2; exit}'\'' rust-toolchain.toml)"
+              if [ -z "${RUST_TOOLCHAIN}" ]; then
+                echo "::error::Failed to read channel from rust-toolchain.toml" >&2
+                exit 1
+              fi
+
+              RUSTUP_VERSION="1.29.3"
+              RUSTUP_INIT_SHA256="b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55"
+              curl --proto "=https" --tlsv1.2 -fsSL -o /tmp/rustup-init \
+                "https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/x86_64-unknown-linux-gnu/rustup-init"
+              printf "%s  %s\n" "${RUSTUP_INIT_SHA256}" "/tmp/rustup-init" | sha256sum -c -
+              chmod +x /tmp/rustup-init
+              /tmp/rustup-init -y --profile minimal --default-toolchain "${RUST_TOOLCHAIN}" --no-modify-path
+              rm -f /tmp/rustup-init
+              export PATH="${CARGO_HOME}/bin:${PATH}"
+              rustc --version
+              cargo --version
+
+              cargo build --release --workspace --locked
+            '
+
+      - name: Verify Linux glibc compatibility (<= 2.35) & Debian 12 smoke test
+        run: |
+          set -euo pipefail
+          MAX_GLIBC="2.35"
+
+          for bin in target/release/scruple target/release/scruple-gui; do
+            echo "=== Checking GLIBC symbol versions in ${bin} (ceiling: ${MAX_GLIBC}) ==="
+            VERSIONS="$(readelf -V "${bin}" \
+              | sed -n '/Version needs section/,$p' \
+              | awk '/Name: GLIBC_[0-9]/ && !/Flags:.*WEAK/ { for (i=1; i<=NF; i++) if ($i == "Name:") { sub(/^GLIBC_/, "", $(i+1)); print $(i+1) } }' \
+              | sort -Vu)"
+            MAX_FOUND="$(echo "${VERSIONS}" | tail -n 1)"
+            echo "Max non-WEAK GLIBC version in ${bin}: ${MAX_FOUND:-none}"
+
+            if readelf -V "${bin}" | sed -n '/Version needs section/,$p' | grep -q 'Name: GLIBC_PRIVATE'; then
+              echo "::error::${bin} depends on GLIBC_PRIVATE"
+              exit 1
+            fi
+
+            for ver in ${VERSIONS}; do
+              if ! printf '%s\n%s\n' "${ver}" "${MAX_GLIBC}" | sort -V -C; then
+                echo "::error::${bin} requires GLIBC_${ver}, exceeding ceiling GLIBC_${MAX_GLIBC}"
+                readelf --dyn-syms -W "${bin}" | grep "GLIBC_${ver}" || true
+                exit 1
+              fi
+            done
+          done
+
+          # Pinned by digest so every release uses the same Debian 12 smoke-test image.
+          # Update the tag and digest together.
+          docker run --rm \
+            -v "${PWD}/target/release:/bins:ro" \
+            debian:bookworm@sha256:1d04200c2ece1d4d75a2a6f8e11ebce7d86a2ae28b34bb2c9cbb3ee9f4953e75 bash -euo pipefail -c '
+              for bin in scruple scruple-gui; do
+                echo "=== Debian 12 ldd: ${bin} ==="
+                LDD_OUT="$(ldd "/bins/${bin}")"
+                echo "${LDD_OUT}"
+                if echo "${LDD_OUT}" | grep -q "not found"; then
+                  echo "::error::Missing shared library for ${bin} on Debian 12"
+                  exit 1
+                fi
+                "/bins/${bin}" --version
+              done
+            '
+
+      - name: Package Linux .tar.gz, .deb, and .AppImage
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          VER: ${{ steps.meta.outputs.ver }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+
+          # 1. Portable .tar.gz archive (CLI + GUI)
+          PKG="scruple-${TAG}-x86_64-unknown-linux-gnu"
+          mkdir -p "staging/${PKG}"
+          cp target/release/scruple "staging/${PKG}/"
+          cp target/release/scruple-gui "staging/${PKG}/"
+          cp LICENSE README.md SPEC.md "staging/${PKG}/"
+          tar -C staging -czf "dist/${PKG}.tar.gz" "${PKG}"
+
+          # Render 256x256 PNG icon from official SVG
+          rsvg-convert -w 256 -h 256 assets/scruple-icon.svg -o staging/scruple.png
+
+          # 2. Debian / Ubuntu .deb package
+          DEB_ROOT="staging/deb"
+          mkdir -p \
+            "${DEB_ROOT}/DEBIAN" \
+            "${DEB_ROOT}/usr/bin" \
+            "${DEB_ROOT}/usr/share/applications" \
+            "${DEB_ROOT}/usr/share/icons/hicolor/256x256/apps" \
+            "${DEB_ROOT}/usr/share/icons/hicolor/scalable/apps" \
+            "${DEB_ROOT}/usr/share/doc/scruple"
+
+          install -m 0755 target/release/scruple "${DEB_ROOT}/usr/bin/scruple"
+          install -m 0755 target/release/scruple-gui "${DEB_ROOT}/usr/bin/scruple-gui"
+          install -m 0644 staging/scruple.png "${DEB_ROOT}/usr/share/icons/hicolor/256x256/apps/scruple.png"
+          install -m 0644 assets/scruple-icon.svg "${DEB_ROOT}/usr/share/icons/hicolor/scalable/apps/scruple.svg"
+          install -m 0644 LICENSE README.md SPEC.md "${DEB_ROOT}/usr/share/doc/scruple/"
+
+          cat > "${DEB_ROOT}/usr/share/applications/scruple.desktop" <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=Scruple
+          Comment=Post-quantum SQIsign + RandomX cryptocurrency node and wallet
+          Exec=scruple-gui
+          Icon=scruple
+          Terminal=false
+          Categories=Finance;Network;
+          StartupWMClass=scruple-gui
+          EOF
+
+          cat > "${DEB_ROOT}/DEBIAN/control" <<EOF
+          Package: scruple
+          Version: ${VER}
+          Section: utils
+          Priority: optional
+          Architecture: amd64
+          Maintainer: Scruple Developers <barrydeen@protonmail.com>
+          Homepage: https://scruple.money
+          Description: Scruple (XSL) post-quantum cryptocurrency full node and desktop wallet
+           Minimalist, post-quantum (SQIsign Round-3 + RandomX) UTXO cryptocurrency
+           node (scruple) and pure-Rust desktop wallet/miner (scruple-gui).
+          EOF
+
+          dpkg-deb --build --root-owner-group "${DEB_ROOT}" "dist/scruple_${VER}_amd64.deb"
+
+          # 3. Portable Linux .AppImage (GUI + bundled CLI)
+          APPDIR="staging/Scruple.AppDir"
+          mkdir -p "${APPDIR}/usr/bin"
+          install -m 0755 target/release/scruple-gui "${APPDIR}/usr/bin/scruple-gui"
+          install -m 0755 target/release/scruple "${APPDIR}/usr/bin/scruple"
+          install -m 0644 staging/scruple.png "${APPDIR}/scruple.png"
+          cp "${DEB_ROOT}/usr/share/applications/scruple.desktop" "${APPDIR}/scruple.desktop"
+
+          cat > "${APPDIR}/AppRun" <<'EOF'
+          #!/bin/sh
+          HERE="$(dirname "$(readlink -f "$0")")"
+          export PATH="${HERE}/usr/bin:${PATH}"
+          exec "${HERE}/usr/bin/scruple-gui" "$@"
+          EOF
+          chmod +x "${APPDIR}/AppRun"
+
+          APPIMAGETOOL_VERSION="1.9.1"
+          APPIMAGETOOL_SHA256="ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0"
+          curl --proto "=https" --tlsv1.2 -fsSL -o staging/appimagetool \
+            "https://github.com/AppImage/appimagetool/releases/download/${APPIMAGETOOL_VERSION}/appimagetool-x86_64.AppImage"
+          printf '%s  %s\n' "${APPIMAGETOOL_SHA256}" "staging/appimagetool" | sha256sum -c -
+          chmod +x staging/appimagetool
+          ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 staging/appimagetool \
+            "${APPDIR}" "dist/Scruple-${TAG}-x86_64.AppImage"
+
+          ls -lh dist/
+
+      - name: Attest build provenance
+        if: github.event.repository.private == false
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: "dist/*"
+
+      - name: Upload Linux release artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-linux-x86_64
+          path: dist/*
+
+  build-flatpak:
+    name: Build Linux x86_64 (.flatpak)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    container:
+      # Pinned by digest so every build uses the same SDK image. Update the tag and digest together.
+      image: ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-25.08@sha256:8847f8c477db83c5015a7e9215adcd130e269c2b8964683ffe1becd928ccff9f
+      options: --privileged
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Determine release tag
+        id: meta
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Validate desktop file and AppStream metadata
+        run: |
+          desktop-file-validate packaging/flatpak/money.scruple.wallet.desktop
+          appstreamcli validate --no-net packaging/flatpak/money.scruple.wallet.metainfo.xml
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.14"
+          enable-cache: false
+
+      - name: Generate offline crate sources from Cargo.lock
+        run: packaging/flatpak/generate-cargo-sources.sh
+
+      - name: Build Flatpak bundle
+        uses: flatpak/flatpak-github-actions/flatpak-builder@79327416609af08178ad73b352877e51450790b3 # v6.8
+        with:
+          manifest-path: packaging/flatpak/money.scruple.wallet.yml
+          bundle: Scruple-${{ steps.meta.outputs.tag }}-x86_64.flatpak
+          branch: stable
+          build-dir: build-dir
+          # Build attested release artifacts from scratch, never from CI's cache.
+          cache: false
+          upload-artifact: false
+
+      - name: Smoke-test the sandboxed binaries
+        run: |
+          set -euo pipefail
+          for bin in scruple scruple-gui; do
+            flatpak build build-dir "$bin" --version
+          done
+
+      - name: Collect Flatpak bundle
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          mv "Scruple-${TAG}-x86_64.flatpak" dist/
+          ls -lh dist/
+
+      - name: Attest build provenance
+        if: github.event.repository.private == false
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: "dist/*"
+
+      - name: Upload Flatpak release artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-linux-flatpak-x86_64
+          path: dist/*
+
+      - name: Assemble the Orchard app tree
+        run: |
+          set -euo pipefail
+          packaging/orchard/assemble-tree.sh build-dir
+          # A tarball keeps the binaries' executable bits through the artifact upload.
+          tar -C packaging/orchard -czf orchard-tree-x86_64.tgz tree
+
+      - name: Upload the Orchard app tree
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: orchard-tree-x86_64
+          path: orchard-tree-x86_64.tgz
+          retention-days: 1
+
+  # Pushes the Flatpak to GitHub Container Registry as an Orchard image, without
+  # signing or announcing anything. orchard.yml signs the Orchard release once the
+  # GitHub release is published. See packaging/orchard/README.md.
+  orchard-upload:
+    name: Push Orchard image (x86_64, unsigned)
+    needs: build-flatpak
+    # Only the Scruple repository pushes Orchard images, never a fork, and
+    # prereleases are never announced on Orchard (see orchard.yml).
+    if: >-
+      github.repository == 'scruple-money/scruple' &&
+      !contains(github.event.inputs.tag || github.ref_name, '-') &&
+      (github.event_name == 'push' || github.event.inputs.create_release == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    env:
+      # orchard-publish v0.5.5, pinned by commit. Keep in step with orchard.yml.
+      ORCHARD_REV: 40358859d3847e4a5759a7c0848d19a727e2d37d
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Determine release version
+        id: meta
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          echo "ver=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Download the Orchard app tree
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: orchard-tree-x86_64
+
+      - name: Unpack the app tree
+        run: tar -C packaging/orchard -xzf orchard-tree-x86_64.tgz
+
+      # The notes are baked into the image, so this must run before the push. It
+      # also fails the job at tag time if the metainfo has no entry for the version.
+      - name: Fill in the release notes
+        env:
+          VERSION: ${{ steps.meta.outputs.ver }}
+        run: python3 packaging/orchard/set-release-notes.py "${VERSION}"
+
+      - name: Install orchard-publish
+        run: |
+          cargo install --locked --git https://github.com/Letdown2491/orchard \
+            --rev "${ORCHARD_REV}" orchard-publish
+          echo "${HOME}/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Push the image to GitHub Container Registry
+        env:
+          ORCHARD_REGISTRY_USER: ${{ github.actor }}
+          ORCHARD_REGISTRY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+          ORCHARD_PUBLISH_VERSION: ${{ steps.meta.outputs.ver }}
+        run: |
+          set -euo pipefail
+          OWNER="${GITHUB_REPOSITORY_OWNER,,}"
+          # --skip-relays skips the anonymous pull check, which fails while a new
+          # ghcr.io package is still private. The push itself verifies the digest,
+          # and orchard.yml runs the anonymous check before it signs.
+          orchard-publish packaging/orchard/money.scruple.wallet.publish.toml \
+            --upload-only --skip-relays --arch linux-x86_64 --out orchard-dist \
+            --registry "ghcr.io/${OWNER}/money.scruple.wallet" \
+            --tag "${ORCHARD_PUBLISH_VERSION}"
+          mkdir -p dist
+          cp orchard-dist/money.scruple.wallet-linux-x86_64.asset.json dist/
+          cat dist/*.asset.json
+
+      - name: Attest build provenance
+        if: github.event.repository.private == false
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: "dist/*"
+
+      - name: Upload the Orchard asset metadata
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-orchard-asset-x86_64
+          path: dist/*
+
+  build-macos:
+    name: Build macOS ${{ matrix.arch }} (.dmg, .tar.gz)
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            arch: arm64
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            arch: x86_64
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Determine release tag
+        id: meta
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          VER="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "ver=${VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: "1.100.1"
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Build release binaries
+        run: cargo build --release --workspace --locked
+
+      - name: Package macOS .tar.gz and .dmg
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          VER: ${{ steps.meta.outputs.ver }}
+          TARGET: ${{ matrix.target }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist staging
+
+          # 1. Portable .tar.gz archive (CLI + GUI)
+          PKG="scruple-${TAG}-${TARGET}"
+          mkdir -p "staging/${PKG}"
+          cp target/release/scruple "staging/${PKG}/"
+          cp target/release/scruple-gui "staging/${PKG}/"
+          cp LICENSE README.md SPEC.md "staging/${PKG}/"
+          tar -C staging -czf "dist/${PKG}.tar.gz" "${PKG}"
+
+          # 2. Scruple.app bundle & compressed .dmg
+          APP="staging/dmg/Scruple.app"
+          mkdir -p "${APP}/Contents/MacOS" "${APP}/Contents/Resources"
+          cp target/release/scruple-gui "${APP}/Contents/MacOS/scruple-gui"
+          cp target/release/scruple "${APP}/Contents/MacOS/scruple"
+          chmod +x "${APP}/Contents/MacOS/scruple-gui" "${APP}/Contents/MacOS/scruple"
+
+          # Generate .icns app icon using built-in macOS sips + iconutil (zero Homebrew)
+          ICONSET="staging/Scruple.iconset"
+          mkdir -p "${ICONSET}"
+          for sz in 16 32 128 256 512; do
+            sips -z "${sz}" "${sz}" assets/scruple-icon-1024.png --out "${ICONSET}/icon_${sz}x${sz}.png" >/dev/null
+            sz2=$((sz * 2))
+            sips -z "${sz2}" "${sz2}" assets/scruple-icon-1024.png --out "${ICONSET}/icon_${sz}x${sz}@2x.png" >/dev/null
+          done
+          iconutil -c icns "${ICONSET}" -o "${APP}/Contents/Resources/Scruple.icns"
+
+          cat > "${APP}/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key>
+            <string>Scruple</string>
+            <key>CFBundleDisplayName</key>
+            <string>Scruple</string>
+            <key>CFBundleIdentifier</key>
+            <string>money.scruple.wallet</string>
+            <key>CFBundleVersion</key>
+            <string>${VER}</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${VER}</string>
+            <key>CFBundleExecutable</key>
+            <string>scruple-gui</string>
+            <key>CFBundleIconFile</key>
+            <string>Scruple</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+          </dict>
+          </plist>
+          EOF
+
+          # Ad-hoc sign the app bundle inside-out so Contents/_CodeSignature seals
+          # Info.plist, Resources, and both Mach-O executables.
+          codesign --force --sign - "${APP}/Contents/MacOS/scruple"
+          codesign --force --sign - "${APP}/Contents/MacOS/scruple-gui"
+          codesign --force --sign - "${APP}"
+          codesign --verify --deep --strict --verbose=2 "${APP}"
+
+          # Smoke-test launching the bundled binary from `/` (Finder's working directory)
+          GUI_BIN="${PWD}/${APP}/Contents/MacOS/scruple-gui"
+          (cd / && "${GUI_BIN}" --version)
+
+          ln -s /Applications staging/dmg/Applications
+          hdiutil create \
+            -volname "Scruple ${TAG}" \
+            -srcfolder staging/dmg \
+            -ov \
+            -format UDZO \
+            "dist/Scruple-${TAG}-macos-${ARCH}.dmg"
+
+          ls -lh dist/
+
+      - name: Attest build provenance
+        if: github.event.repository.private == false
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: "dist/*"
+
+      - name: Upload macOS release artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-macos-${{ matrix.arch }}
+          path: dist/*
+
+  build-windows:
+    name: Build Windows x86_64 (.zip with .exe)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Determine release tag
+        id: meta
+        shell: pwsh
+        run: |
+          $tag = "${{ github.event.inputs.tag || github.ref_name }}"
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: "1.100.1"
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Build release binaries
+        run: cargo build --release --workspace --locked
+
+      - name: Smoke-test Windows binaries
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          .\target\release\scruple.exe --version
+          .\target\release\scruple-gui.exe --version
+
+      - name: Package Windows .zip archive
+        shell: pwsh
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $pkg = "scruple-$env:TAG-x86_64-pc-windows-msvc"
+          New-Item -ItemType Directory -Force -Path "dist", "staging\$pkg" | Out-Null
+          Copy-Item "target\release\scruple.exe" "staging\$pkg\"
+          Copy-Item "target\release\scruple-gui.exe" "staging\$pkg\"
+          Copy-Item "LICENSE", "README.md", "SPEC.md" "staging\$pkg\"
+          Compress-Archive -Path "staging\$pkg" -DestinationPath "dist\$pkg.zip" -Force
+          Get-ChildItem dist
+
+      - name: Attest build provenance
+        if: github.event.repository.private == false
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: "dist/*"
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-windows-x86_64
+          path: dist/*
+
+  publish-draft:
+    name: Create Draft GitHub Release
+    needs: [build-linux, build-flatpak, orchard-upload, build-macos, build-windows]
+    if: >-
+      always() &&
+      needs.build-linux.result == 'success' &&
+      (github.event_name == 'push' || github.event.inputs.create_release == 'true')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          path: release-files
+          merge-multiple: true
+
+      - name: Generate unified SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd release-files
+          LC_ALL=C sha256sum * | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Attest SHA256SUMS.txt provenance
+        if: github.event.repository.private == false
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: "release-files/SHA256SUMS.txt"
+
+      - name: Create draft release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        with:
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          name: "Scruple ${{ github.event.inputs.tag || github.ref_name }}"
+          draft: true
+          prerelease: ${{ contains(github.event.inputs.tag || github.ref_name, '-') }}
+          generate_release_notes: true
+          body: |
+            ### macOS Installation Note (Unsigned / Ad-Hoc Signed Build)
+            Because these releases are ad-hoc signed without an Apple Developer ID certificate, macOS Gatekeeper quarantines downloaded `.dmg` files. After dragging **Scruple.app** into `/Applications`, run once in Terminal before opening:
+            ```bash
+            xattr -cr /Applications/Scruple.app
+            ```
+          files: |
+            release-files/*

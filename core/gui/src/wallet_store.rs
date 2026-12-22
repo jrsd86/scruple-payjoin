@@ -1,0 +1,676 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use zeroize::{Zeroize, Zeroizing};
+
+use scruple::crypto::{parse_address, Hash32};
+use scruple::p2p::NodeContext;
+use scruple::wallet::{KeyRecord, RescanSummary, Wallet, WalletFileLock};
+
+#[derive(Debug, Clone)]
+pub struct WalletFileInfo {
+    pub path: PathBuf,
+    pub name: String,
+    pub encrypted: bool,
+}
+
+/// An unlocked wallet currently held open with an exclusive OS-level `WalletFileLock`.
+pub struct ActiveWallet {
+    pub name: String,
+    pub path: PathBuf,
+    pub encrypted: bool,
+    pub passphrase: Option<Zeroizing<String>>,
+    pub wallet: Wallet,
+    pub _lock: WalletFileLock,
+}
+
+impl ActiveWallet {
+    pub fn passphrase_str(&self) -> Option<&str> {
+        self.passphrase.as_deref().map(String::as_str)
+    }
+
+    /// Persist wallet to disk, refusing to silently downgrade an encrypted wallet to plaintext.
+    pub fn save_locked(&self) -> Result<(), String> {
+        if self.encrypted && self.passphrase.is_none() {
+            return Err("Refusing to save encrypted wallet without active passphrase.".into());
+        }
+        save_wallet(&self.wallet, &self.path, self.passphrase_str())
+    }
+
+    pub fn zeroize_passphrase(&mut self) {
+        if let Some(mut p) = self.passphrase.take() {
+            p.zeroize();
+        }
+    }
+}
+
+pub fn wallet_name_from_path(path: &Path) -> String {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("wallet")
+        .to_string()
+}
+
+fn sanitize_name(name: &str) -> String {
+    let mut out = String::new();
+    for ch in name.trim().chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            out.push(ch.to_ascii_lowercase());
+        } else if ch.is_whitespace() {
+            out.push('-');
+        }
+    }
+    if out.is_empty() {
+        out.push_str("wallet");
+    }
+    out
+}
+
+pub fn wallet_path(dir: &Path, name: &str) -> PathBuf {
+    dir.join(format!("{}.json", sanitize_name(name)))
+}
+
+fn unique_wallet_path(dir: &Path, name: &str) -> PathBuf {
+    let base = wallet_path(dir, name);
+    if !base.exists() {
+        return base;
+    }
+    let stem = base
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("wallet");
+    for i in 2..10_000 {
+        let candidate = dir.join(format!("{stem}-{i}.json"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    base
+}
+
+pub fn list_wallets(dir: &Path, extra_wallet: Option<&Path>) -> Vec<WalletFileInfo> {
+    let mut out = Vec::new();
+    let mut seen_paths: Vec<PathBuf> = Vec::new();
+
+    if let Some(extra) = extra_wallet {
+        if extra.is_file() {
+            let canon = fs::canonicalize(extra).unwrap_or_else(|_| extra.to_path_buf());
+            let encrypted = Wallet::is_encrypted_file(extra).unwrap_or(false);
+            out.push(WalletFileInfo {
+                name: wallet_name_from_path(extra),
+                path: extra.to_path_buf(),
+                encrypted,
+            });
+            seen_paths.push(canon);
+        }
+    }
+
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if seen_paths.contains(&canon) {
+                continue;
+            }
+            seen_paths.push(canon);
+            let encrypted = Wallet::is_encrypted_file(&path).unwrap_or(false);
+            out.push(WalletFileInfo {
+                name: wallet_name_from_path(&path),
+                path,
+                encrypted,
+            });
+        }
+    }
+
+    out.sort_by_key(|a| a.name.to_lowercase());
+    out
+}
+
+pub fn create_wallet_at_path_locked(
+    path: &Path,
+    passphrase: Option<&str>,
+) -> Result<(Wallet, Zeroizing<String>, PathBuf, WalletFileLock), String> {
+    if path.exists() {
+        return Err(format!(
+            "Wallet file {} already exists; choose another name or path.",
+            path.display()
+        ));
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| format!("create wallet dir: {e}"))?;
+        }
+    }
+    let lock = WalletFileLock::acquire(path).map_err(|e| format!("lock wallet: {e}"))?;
+    let (wallet, mnemonic) = Wallet::create_new();
+    wallet
+        .save_with_passphrase(path, passphrase)
+        .map_err(|e| format!("save wallet: {e}"))?;
+    Ok((wallet, Zeroizing::new(mnemonic), path.to_path_buf(), lock))
+}
+
+pub fn create_wallet_locked(
+    dir: &Path,
+    name: &str,
+    passphrase: Option<&str>,
+) -> Result<(Wallet, Zeroizing<String>, PathBuf, WalletFileLock), String> {
+    fs::create_dir_all(dir).map_err(|e| format!("create wallet dir: {e}"))?;
+    let path = unique_wallet_path(dir, name);
+    create_wallet_at_path_locked(&path, passphrase)
+}
+
+pub fn create_wallet_from_entropy_at_path_locked(
+    path: &Path,
+    mut entropy: [u8; 32],
+    passphrase: Option<&str>,
+) -> Result<(Wallet, Zeroizing<String>, PathBuf, WalletFileLock), String> {
+    if path.exists() {
+        entropy.zeroize();
+        return Err(format!(
+            "Wallet file {} already exists; choose another name or path.",
+            path.display()
+        ));
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| format!("create wallet dir: {e}"))?;
+        }
+    }
+    let lock = WalletFileLock::acquire(path).map_err(|e| format!("lock wallet: {e}"))?;
+    let res = Wallet::create_from_entropy_32(entropy);
+    entropy.zeroize();
+    let (wallet, mnemonic) = res.map_err(|e| format!("create wallet from entropy: {e}"))?;
+    wallet
+        .save_with_passphrase(path, passphrase)
+        .map_err(|e| format!("save wallet: {e}"))?;
+    Ok((wallet, Zeroizing::new(mnemonic), path.to_path_buf(), lock))
+}
+
+/// Create and save a new HD wallet from 32 bytes of BYOE (or mixed) entropy while holding
+/// an exclusive `WalletFileLock`. Zeroizes the temporary entropy array before returning.
+pub fn create_wallet_from_entropy_locked(
+    dir: &Path,
+    name: &str,
+    entropy: [u8; 32],
+    passphrase: Option<&str>,
+) -> Result<(Wallet, Zeroizing<String>, PathBuf, WalletFileLock), String> {
+    fs::create_dir_all(dir).map_err(|e| format!("create wallet dir: {e}"))?;
+    let path = unique_wallet_path(dir, name);
+    create_wallet_from_entropy_at_path_locked(&path, entropy, passphrase)
+}
+
+pub fn import_wallet_at_path_locked(
+    path: &Path,
+    mnemonic: &str,
+    passphrase: Option<&str>,
+    gap_limit: u32,
+) -> Result<(Wallet, PathBuf, WalletFileLock), String> {
+    if path.exists() {
+        return Err(format!(
+            "Wallet file {} already exists; choose another name or path.",
+            path.display()
+        ));
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| format!("create wallet dir: {e}"))?;
+        }
+    }
+    let lock = WalletFileLock::acquire(path).map_err(|e| format!("lock wallet: {e}"))?;
+    let wallet = Wallet::from_mnemonic(mnemonic, gap_limit).map_err(|e| e.to_string())?;
+    wallet
+        .save_with_passphrase(path, passphrase)
+        .map_err(|e| format!("save wallet: {e}"))?;
+    Ok((wallet, path.to_path_buf(), lock))
+}
+
+pub fn import_wallet_locked(
+    dir: &Path,
+    name: &str,
+    mnemonic: &str,
+    passphrase: Option<&str>,
+    gap_limit: u32,
+) -> Result<(Wallet, PathBuf, WalletFileLock), String> {
+    fs::create_dir_all(dir).map_err(|e| format!("create wallet dir: {e}"))?;
+    let path = unique_wallet_path(dir, name);
+    import_wallet_at_path_locked(&path, mnemonic, passphrase, gap_limit)
+}
+
+/// Acquire the exclusive `WalletFileLock` for `path`, then load the wallet file.
+pub fn open_wallet_locked(
+    path: &Path,
+    passphrase: Option<&str>,
+) -> Result<(Wallet, bool, WalletFileLock), String> {
+    let lock = WalletFileLock::acquire(path).map_err(|e| format!("{e}"))?;
+    let encrypted = Wallet::is_encrypted_file(path).map_err(|e| e.to_string())?;
+    if encrypted && passphrase.is_none() {
+        return Err("wallet is encrypted; enter a passphrase".into());
+    }
+    let wallet = Wallet::load(path, passphrase).map_err(|e| e.to_string())?;
+    Ok((wallet, encrypted, lock))
+}
+
+pub fn save_wallet(wallet: &Wallet, path: &Path, passphrase: Option<&str>) -> Result<(), String> {
+    wallet
+        .save_with_passphrase(path, passphrase)
+        .map_err(|e| e.to_string())
+}
+
+/// Remove a wallet's `.ecash/` sidecar directory, wallet file, and sidecar `.lock` file
+/// (caller must drop `WalletFileLock` and any `EcashDirLock` first).
+///
+/// Removes `.ecash/` FIRST so if sidecar deletion fails (e.g. permissions or an open handle on
+/// Windows), the primary wallet file remains intact rather than reporting an error with the
+/// wallet already deleted and `.ecash/` orphaned.
+pub fn delete_wallet_files(path: &Path) -> Result<(), String> {
+    let ecash_dir = scruple::ecash::ecash_sidecar_dir(path);
+    if ecash_dir.exists() {
+        fs::remove_dir_all(&ecash_dir).map_err(|e| {
+            format!(
+                "failed to remove eCash directory {}: {e}",
+                ecash_dir.display()
+            )
+        })?;
+    }
+    fs::remove_file(path).map_err(|e| format!("{e}"))?;
+    let lock_path = WalletFileLock::lock_path_for(path);
+    let _ = fs::remove_file(lock_path);
+    Ok(())
+}
+
+/// Outcome of a local embedded-node HD wallet rescan, including sync heights so the UI can warn
+/// when a rescan ran before Initial Block Download completed.
+pub struct LocalRescanOutcome {
+    pub summary: RescanSummary,
+    pub synced_height: u64,
+    pub header_height: u64,
+}
+
+impl LocalRescanOutcome {
+    pub fn is_syncing(&self) -> bool {
+        self.synced_height < self.header_height
+    }
+
+    pub fn sync_suffix(&self) -> String {
+        if self.is_syncing() {
+            format!(
+                " (node syncing {}/{} — rescan again once synced)",
+                self.synced_height, self.header_height
+            )
+        } else if self.synced_height == 0 {
+            " (node at height #0 — rescan once peers sync)".into()
+        } else {
+            String::new()
+        }
+    }
+}
+
+/// Rescan the embedded node's active UTXO set and persistent ever-seen address index
+/// (`SEEN_ADDRS_TABLE`) to discover all used receive & change HD keys — including coins beyond
+/// 20+ consecutive spent historical addresses — without blocking the egui UI thread if the node
+/// is busy validating blocks.
+pub fn rescan_wallet_local(
+    ctx: &NodeContext,
+    wallet: &mut Wallet,
+    gap_limit: u32,
+) -> Result<LocalRescanOutcome, String> {
+    let chain = ctx.chain.try_lock().map_err(|_| {
+        "Node is busy validating blocks; try rescanning again in a moment.".to_string()
+    })?;
+    let synced_height = chain.height();
+    let header_height = chain.header_height();
+    let summary = wallet
+        .try_rescan_with_seen_query(
+            gap_limit,
+            |hashes: &[Hash32]| chain.try_utxos_for_addresses(hashes),
+            |hashes: &[Hash32]| {
+                chain
+                    .try_seen_addresses(hashes)
+                    .map(|v| v.into_iter().collect())
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(LocalRescanOutcome {
+        summary,
+        synced_height,
+        header_height,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Per-block rotating mining payout address logic
+// ---------------------------------------------------------------------------
+
+/// Resolve the active fresh unused even receive address for mining WITHOUT burning new
+/// addresses on restarts or template refreshes when no block has been found yet.
+///
+/// Returns `(key_record, derived_new)` where `derived_new == true` indicates that a fresh key
+/// was appended to `wallet` and should be persisted to disk.
+pub fn resolve_unused_mining_address<F>(
+    wallet: &mut Wallet,
+    mut is_used: F,
+) -> Result<(KeyRecord, bool), String>
+where
+    F: FnMut(&Hash32) -> bool,
+{
+    let mut receive_keys: Vec<(Option<u32>, Hash32, KeyRecord)> = Vec::new();
+    for k in &wallet.keys {
+        if k.is_change() {
+            continue;
+        }
+        if let Ok(h) = k.addr_hash() {
+            receive_keys.push((k.index, h, k.clone()));
+        }
+    }
+    receive_keys.sort_by_key(|(idx, _, _)| match idx {
+        Some(i) => (0u8, *i),
+        None => (1u8, u32::MAX),
+    });
+
+    let mut highest_used_hd: Option<u32> = None;
+    let mut statuses: Vec<(Option<u32>, KeyRecord, bool)> = Vec::with_capacity(receive_keys.len());
+    for (idx, h, rec) in receive_keys {
+        let used = is_used(&h);
+        if used {
+            if let Some(i) = idx {
+                highest_used_hd = Some(highest_used_hd.map_or(i, |prev| prev.max(i)));
+            }
+        }
+        statuses.push((idx, rec, used));
+    }
+
+    for (idx, rec, used) in statuses {
+        if used {
+            continue;
+        }
+        if let Some(i) = idx {
+            if highest_used_hd.is_some_and(|hi| i <= hi) {
+                continue;
+            }
+        }
+        return Ok((rec, false));
+    }
+
+    let rec = wallet
+        .try_next_unused_receive_address(is_used)
+        .map_err(|e| e.to_string())?;
+    Ok((rec, true))
+}
+
+/// Called immediately after a mined block is accepted into `ChainState`:
+/// 1. Auto-labels the mined receive address and coinbase outpoint (`<height>:0:0`) with
+///    `"Mined block #<height>"` if unlabeled.
+/// 2. Derives/selects the next unused even receive address (`try_next_unused_receive_address`),
+///    guaranteeing strict rotation away from `mined_addr`.
+pub fn rotate_mining_address_after_block<F>(
+    wallet: &mut Wallet,
+    mined_addr: &str,
+    height: u64,
+    mut is_used: F,
+) -> Result<KeyRecord, String>
+where
+    F: FnMut(&Hash32) -> bool,
+{
+    if height > 0 {
+        let label = format!("Mined block #{height}");
+        if wallet.get_label(mined_addr).is_none() {
+            wallet.set_label(mined_addr.to_string(), label.clone());
+        }
+        let coinbase_op_key = format!("{height}:0:0");
+        if wallet.get_label(&coinbase_op_key).is_none() {
+            wallet.set_label(coinbase_op_key, label);
+        }
+    }
+    let mined_hash = parse_address(mined_addr).ok().map(|(_, h)| h);
+    let (next_rec, _derived) =
+        resolve_unused_mining_address(wallet, |h| mined_hash == Some(*h) || is_used(h))?;
+    Ok(next_rec)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let mut dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        dir.push(format!("scruple_gui_wallet_store_{tag}_{pid}_{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn wallet_file_lock_prevents_concurrent_open_and_releases_on_drop() {
+        let dir = temp_dir("lock");
+        let (_w, _mnem, path, lock) =
+            create_wallet_locked(&dir, "alice", None).expect("create locked");
+
+        let err = open_wallet_locked(&path, None).unwrap_err();
+        assert!(
+            err.to_lowercase().contains("lock"),
+            "expected lock error, got: {err}"
+        );
+
+        drop(lock);
+        let (reopened, encrypted, lock2) =
+            open_wallet_locked(&path, None).expect("reopen after unlock");
+        assert!(!encrypted);
+        assert!(!reopened.keys.is_empty());
+        drop(lock2);
+
+        delete_wallet_files(&path).expect("delete wallet files");
+        assert!(!path.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mining_address_reused_when_no_block_found_and_rotates_on_every_found_block() {
+        let dir = temp_dir("mining_rotate");
+        let pass = Zeroizing::new("hunter2-secret".to_string());
+        let (wallet, _mnem, path, lock) =
+            create_wallet_locked(&dir, "miner", Some(pass.as_str())).expect("create encrypted");
+        let mut active = ActiveWallet {
+            name: "miner".into(),
+            path: path.clone(),
+            encrypted: true,
+            passphrase: Some(pass.clone()),
+            wallet,
+            _lock: lock,
+        };
+
+        // Derive an odd change address to verify mining NEVER selects change indices.
+        let chg = active.wallet.try_next_change_address().unwrap();
+        assert!(chg.is_change());
+
+        let mut used_hashes: HashSet<Hash32> = HashSet::new();
+        let addr0 = active.wallet.keys[0].address.clone();
+        let hash0 = active.wallet.keys[0].addr_hash().unwrap();
+
+        // 1) No block found yet: repeated resolves (e.g. template refresh or restart) MUST
+        //    keep returning index 0 without deriving or burning new addresses.
+        let (r1, derived1) =
+            resolve_unused_mining_address(&mut active.wallet, |h| used_hashes.contains(h)).unwrap();
+        assert_eq!(r1.address, addr0);
+        assert_eq!(r1.index, Some(0));
+        assert!(!derived1);
+        let (r2, derived2) =
+            resolve_unused_mining_address(&mut active.wallet, |h| used_hashes.contains(h)).unwrap();
+        assert_eq!(r2.address, addr0);
+        assert!(!derived2);
+
+        // 2) Block #1 found to addr0 -> auto-labels addr0 & 1:0:0, rotates to even index 2, saves!
+        used_hashes.insert(hash0);
+        let next2 = rotate_mining_address_after_block(&mut active.wallet, &addr0, 1, |h| {
+            used_hashes.contains(h)
+        })
+        .unwrap();
+        assert_eq!(next2.index, Some(2));
+        assert!(!next2.is_change());
+        assert_ne!(next2.address, addr0);
+        assert_eq!(active.wallet.get_label(&addr0), Some("Mined block #1"));
+        assert_eq!(active.wallet.get_label("1:0:0"), Some("Mined block #1"));
+        active
+            .save_locked()
+            .expect("persist encrypted wallet after block #1");
+
+        // 3) Reopen encrypted wallet from disk: index 2 & labels persisted, and resolving
+        //    before finding block #2 reuses index 2 (does not burn index 2!).
+        drop(active);
+        let (mut reloaded, enc, lock2) =
+            open_wallet_locked(&path, Some(pass.as_str())).expect("reopen encrypted");
+        assert!(enc);
+        assert_eq!(reloaded.get_label(&addr0), Some("Mined block #1"));
+        assert_eq!(reloaded.get_label("1:0:0"), Some("Mined block #1"));
+        let (reused2, derived3) =
+            resolve_unused_mining_address(&mut reloaded, |h| used_hashes.contains(h)).unwrap();
+        assert_eq!(reused2.address, next2.address);
+        assert_eq!(reused2.index, Some(2));
+        assert!(!derived3);
+
+        // 4) Pre-existing custom label on next2 is preserved when block #2 is found,
+        //    and if even index 4 is already used on-chain, rotation auto-skips to index 6!
+        reloaded.set_label(next2.address.clone(), "Custom rig label");
+        let hash2 = next2.addr_hash().unwrap();
+        used_hashes.insert(hash2);
+        let key4_hash = reloaded.derive_key_at(4).unwrap().addr_hash().unwrap();
+        used_hashes.insert(key4_hash);
+
+        let next6 = rotate_mining_address_after_block(&mut reloaded, &next2.address, 2, |h| {
+            used_hashes.contains(h)
+        })
+        .unwrap();
+        assert_eq!(next6.index, Some(6));
+        assert!(!next6.is_change());
+        assert_eq!(
+            reloaded.get_label(&next2.address),
+            Some("Custom rig label"),
+            "existing user label must not be overwritten"
+        );
+        assert_eq!(reloaded.get_label("2:0:0"), Some("Mined block #2"));
+
+        drop(lock2);
+        let _ = delete_wallet_files(&path);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rescan_wallet_local_discovers_coins_past_spent_gap_limit() {
+        use scruple::chain::ChainState;
+        use scruple::params::{Network, NetworkParams, BLOCK_REWARD, MIN_RELAY_FEE_PER_BYTE};
+        use scruple::pow::RandomXEngine;
+
+        let mut params = NetworkParams::for_network(Network::Devnet);
+        params.coinbase_maturity = 1;
+        let mut chain = ChainState::new_in_memory(params);
+        let mut pow = RandomXEngine::new();
+
+        let (mut orig, phrase) = Wallet::create_new();
+        let burn_addr = [0xEE; 32];
+
+        // Mine 5 consecutive receive addresses (even indices 0, 2, 4, 6, 8) and spend ALL 5 so
+        // none of them hold live UTXOs anymore (gap_limit = 3 would stop early without seen_addrs).
+        for idx in (0u32..=8).step_by(2) {
+            let rec = orig
+                .keys
+                .iter()
+                .find(|k| k.index == Some(idx))
+                .cloned()
+                .unwrap_or_else(|| orig.try_next_receive_address().unwrap());
+            let h = rec.addr_hash().unwrap();
+            chain.mine_one_block(h, &mut pow).unwrap();
+        }
+        // Mature the 5th coinbase too.
+        chain.mine_one_block(burn_addr, &mut pow).unwrap();
+
+        let to_spend = chain.utxos_for_addresses(&orig.address_hashes().unwrap());
+        assert_eq!(to_spend.len(), 5);
+        let (tx, _) = orig
+            .build_and_sign_tx_coin_control(
+                &to_spend,
+                scruple::params::ADDR_VERSION_SQISIGN_L1,
+                burn_addr,
+                None,
+                MIN_RELAY_FEE_PER_BYTE,
+                None,
+                |_| false,
+            )
+            .unwrap();
+        chain.add_to_mempool(tx).unwrap();
+        chain.mine_one_block(burn_addr, &mut pow).unwrap();
+        assert!(
+            chain
+                .utxos_for_addresses(&orig.address_hashes().unwrap())
+                .is_empty(),
+            "all 5 historical receive addresses must now be fully spent"
+        );
+
+        // Now mine 2 more blocks to higher receive indices (10 and 12) beyond the 5-address spent gap.
+        let rec10 = orig.try_next_receive_address().unwrap();
+        assert_eq!(rec10.index, Some(10));
+        let rec12 = orig.try_next_receive_address().unwrap();
+        assert_eq!(rec12.index, Some(12));
+        chain
+            .mine_one_block(rec10.addr_hash().unwrap(), &mut pow)
+            .unwrap();
+        chain
+            .mine_one_block(rec12.addr_hash().unwrap(), &mut pow)
+            .unwrap();
+
+        let ctx = NodeContext::new(chain, "127.0.0.1:0".into(), vec![]);
+
+        // Fresh seed import with gap_limit = 3 (< 5 spent addresses): MUST still discover both coins
+        // at indices 10 and 12 via `SEEN_ADDRS_TABLE`.
+        let mut recovered = Wallet::from_mnemonic(&phrase, 3).unwrap();
+        let outcome = rescan_wallet_local(&ctx, &mut recovered, 3).unwrap();
+        assert_eq!(outcome.summary.matched_utxos, 2);
+        assert_eq!(outcome.summary.total_balance, 2 * BLOCK_REWARD);
+        assert!(!outcome.is_syncing());
+    }
+
+    #[test]
+    fn delete_wallet_files_removes_ecash_sidecar_directory() {
+        let dir = std::env::temp_dir().join(format!(
+            "scruple_gui_delete_ecash_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let (_w, _phrase, wallet_path, lock) =
+            create_wallet_locked(&dir, "test_wallet", Some("test-passphrase")).unwrap();
+        drop(lock);
+
+        let ecash_net = scruple::ecash::ecash_network_dir(
+            &wallet_path,
+            "deadbeef0123",
+            scruple::params::Network::Mainnet,
+        );
+        fs::create_dir_all(&ecash_net).unwrap();
+        fs::write(ecash_net.join(scruple::ecash::META_FILE), b"{}").unwrap();
+        fs::write(ecash_net.join(scruple::ecash::ACTIVITY_FILE), b"[]").unwrap();
+        let ecash_sidecar = scruple::ecash::ecash_sidecar_dir(&wallet_path);
+        assert!(ecash_sidecar.exists());
+
+        delete_wallet_files(&wallet_path).expect("delete wallet and ecash sidecar");
+        assert!(!wallet_path.exists());
+        assert!(!WalletFileLock::lock_path_for(&wallet_path).exists());
+        assert!(
+            !ecash_sidecar.exists(),
+            "wallet deletion must also remove .ecash/ sidecar directory"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

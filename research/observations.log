@@ -1,0 +1,15 @@
+OBS joint {"bytes":604,"fee":604,"inputs":[28000000,100000000],"outputs":[20999396,107000000],"signers":2}
+OBS auto {"bytes":604,"fee":604,"inputs":[28000000,100000000],"outputs":[20999396,107000000],"signers":2}
+OBS manual {"bytes":604,"fee":604,"inputs":[28000000,100000000],"outputs":[20999396,107000000],"signers":2}
+OBS joint {"bytes":604,"fee":604,"inputs":[28000000,100000000],"outputs":[35000000,92999396],"signers":2}
+OBS auto {"bytes":341,"fee":341,"inputs":[100000000],"outputs":[35000000,64999659],"signers":1}
+OBS manual {"bytes":604,"fee":604,"inputs":[28000000,100000000],"outputs":[35000000,92999396],"signers":2}
+OBS joint {"bytes":604,"fee":604,"inputs":[28000000,100000000],"outputs":[28000396,99999000],"signers":2}
+OBS auto {"bytes":304,"fee":1000,"inputs":[100000000],"outputs":[99999000],"signers":1}
+OBS manual {"bytes":604,"fee":604,"inputs":[28000000,100000000],"outputs":[28000396,99999000],"signers":2}
+OBS joint {"bytes":604,"fee":604,"inputs":[28000000,100000000],"outputs":[28000395,99999001],"signers":2}
+OBS auto {"bytes":304,"fee":999,"inputs":[100000000],"outputs":[99999001],"signers":1}
+OBS manual {"bytes":604,"fee":604,"inputs":[28000000,100000000],"outputs":[28000395,99999001],"signers":2}
+OBS joint {"bytes":604,"fee":604,"inputs":[28000000,100000000],"outputs":[19999396,108000000],"signers":2}
+OBS auto {"bytes":604,"fee":604,"inputs":[28000000,100000000],"outputs":[19999396,108000000],"signers":2}
+OBS manual {"bytes":604,"fee":604,"inputs":[28000000,100000000],"outputs":[19999396,108000000],"signers":2}
