@@ -3,6 +3,7 @@ name = "scruple-payjoin"
 version = "0.2.3"
 edition = "2021"
 publish = false
+license = "MIT"
 
 [dependencies]
 scruple = { path = "core" }
